@@ -4,4 +4,8 @@ pandas
 numpy
 nltk
 matplotlib
+requests
+yt-dlp
 youtube-comment-downloader
+youtube-transcript-api
+faster-whisper
