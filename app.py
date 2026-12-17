@@ -520,4 +520,238 @@ with tab1:
                         notes.append(f"Metadata extraction limited or blocked by {platform}: {e}")
 
                 # 2. Subtitles / Auto-captions
-                if opt_capti
+                # 2. Subtitles / Auto-captions
+                if opt_captions:
+                    with st.spinner("Checking captions / subtitles..."):
+                        cap_items = []
+                        if platform == "YouTube":
+                            yt_id = extract_youtube_id(url)
+                            if yt_id:
+                                cap_items = fetch_youtube_transcript(yt_id)
+                        if not cap_items and info:
+                            cap_items = fetch_subtitles_from_info(info)
+                        if cap_items:
+                            captions_found = True
+                            for ts, txt in cap_items[:150]:
+                                record_item("Caption", ts, txt)
+                            notes.append(f"Scanned {min(len(cap_items), 150)} caption segments.")
+                        else:
+                            notes.append("No public English captions found on this link.")
+
+                # 3. Comments
+                if opt_comments:
+                    with st.spinner("Fetching comments..."):
+                        fetched_comments = []
+                        if platform == "YouTube":
+                            try:
+                                dl = YoutubeCommentDownloader()
+                                raw_c = list(islice(dl.get_comments_from_url(url, sort_by=SORT_BY_POPULAR), int(max_comments)))
+                                fetched_comments = [(c.get("author", "Unknown"), c.get("text", "")) for c in raw_c]
+                            except Exception:
+                                fetched_comments = []
+
+                        if not fetched_comments and platform != "Direct Media URL":
+                            try:
+                                c_opts = {
+                                    "quiet": True,
+                                    "no_warnings": True,
+                                    "skip_download": True,
+                                    "noplaylist": True,
+                                    "getcomments": True,
+                                    "extractor_args": {
+                                        "youtube": {"max_comments": [str(max_comments), str(max_comments), "0", "0"]}
+                                    },
+                                }
+                                if cookie_path:
+                                    c_opts["cookiefile"] = cookie_path
+                                with yt_dlp.YoutubeDL(c_opts) as ydl:
+                                    c_info = ydl.extract_info(url, download=False) or {}
+                                raw_yt = (c_info.get("comments") or [])[: int(max_comments)]
+                                fetched_comments = [(c.get("author", "Unknown"), c.get("text", "")) for c in raw_yt]
+                            except Exception as e:
+                                notes.append(f"Comments could not be scraped from {platform}: {e}")
+
+                        if fetched_comments:
+                            for author, c_text in fetched_comments:
+                                record_item("Comment", author, c_text)
+                            notes.append(f"Scanned {len(fetched_comments)} comments.")
+                        else:
+                            notes.append(
+                                f"No comments retrieved from {platform} (site may disable anonymous scraping, block cloud IPs, or require cookies). "
+                                "You can paste comments manually in the **Batch / Paste Comments** tab."
+                            )
+
+                # 4. Audio Transcription (only if user opted in and no captions found)
+                if opt_audio and not captions_found:
+                    with st.spinner("Downloading audio & running Whisper tiny (first run may take ~1 min)..."):
+                        audio_items, audio_err = download_and_transcribe_url(url, cookiefile=cookie_path)
+                        if audio_err:
+                            notes.append(audio_err)
+                        elif audio_items:
+                            for ts, txt in audio_items:
+                                record_item("Audio (Whisper)", ts, txt)
+                            notes.append(f"Transcribed & scanned {len(audio_items)} spoken audio segments.")
+                        else:
+                            notes.append("No spoken speech detected in the audio track.")
+
+            finally:
+                if cookie_path and os.path.exists(cookie_path):
+                    os.remove(cookie_path)
+
+            if rows:
+                df_res = pd.DataFrame(rows)
+                priority = {"Hate Speech": 0, "Offensive": 1, "Clean": 2}
+                df_res["sort_key"] = df_res["Status"].map(priority)
+                df_res = df_res.sort_values("sort_key").drop(columns=["sort_key"])
+                st.session_state["link_results"] = df_res
+                st.session_state["link_counts"] = counts
+                st.session_state["link_meta"] = meta
+                st.session_state["link_notes"] = notes
+                add_history(platform, meta.get("title", url), len(df_res), counts)
+            else:
+                st.error("Could not extract any scannable text from this URL.")
+                for n in notes:
+                    st.caption(f"• {n}")
+
+    if "link_results" in st.session_state:
+        meta = st.session_state.get("link_meta", {})
+        if meta:
+            st.subheader(f"{meta.get('title', 'Video Report')}")
+            st.caption(f"Platform: **{meta.get('platform')}** • Uploader: **{meta.get('uploader')}** • Duration: **{meta.get('duration')}**")
+        for n in st.session_state.get("link_notes", []):
+            st.caption(f"• {n}")
+        render_results_panel(
+            st.session_state["link_results"],
+            st.session_state["link_counts"],
+            "Universal Link Scan Breakdown",
+            "video_link_hate_speech_report.csv",
+            "link_filter",
+        )
+
+
+# TAB 2: Upload Video / Audio File
+with tab2:
+    st.write("Save any clip/reel to your phone and upload it here to transcribe its speech with **Whisper `tiny`** and scan for hate speech.")
+    media_file = st.file_uploader("Upload Video or Audio (short clips recommended)", type=["mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a"])
+
+    if st.button("Scan Uploaded File", type="primary"):
+        if media_file is None:
+            st.warning("Please upload a video or audio file first.")
+        else:
+            ext = os.path.splitext(media_file.name)[1] or ".mp4"
+            tmp_media = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+            try:
+                tmp_media.write(media_file.getvalue())
+                tmp_media.close()
+                with st.spinner("Transcribing audio with Whisper tiny & scanning text..."):
+                    segments = transcribe_audio_file(tmp_media.name)
+            except Exception as e:
+                segments = []
+                st.error(f"Could not process file: {e}")
+            finally:
+                if os.path.exists(tmp_media.name):
+                    os.remove(tmp_media.name)
+
+            if segments:
+                rows = []
+                counts = {"Hate Speech": 0, "Offensive Language": 0, "Clean / Neutral": 0}
+                for ts, txt in segments:
+                    label, conf, _, triggers = classify_text(txt, custom_words)
+                    counts[label] += 1
+                    rows.append({
+                        "Time": ts,
+                        "Status": to_badge(label),
+                        "Confidence": f"{conf:.1f}%",
+                        "Key Terms": triggers,
+                        "Spoken Text": txt,
+                    })
+                df_res = pd.DataFrame(rows)
+                st.session_state["media_results"] = df_res
+                st.session_state["media_counts"] = counts
+                add_history("File Upload", media_file.name, len(df_res), counts)
+            else:
+                st.info("No spoken speech detected in this file.")
+
+    if "media_results" in st.session_state:
+        render_results_panel(
+            st.session_state["media_results"],
+            st.session_state["media_counts"],
+            "Uploaded Media Speech Breakdown",
+            "uploaded_media_report.csv",
+            "media_filter",
+        )
+
+
+# TAB 3: Batch Paste / Upload Comments
+with tab3:
+    st.write("Works for **any platform** (Instagram, TikTok, X, WhatsApp, etc.) — paste comments one per line or upload a `.txt`/`.csv` file.")
+    pasted_bulk = st.text_area("Paste Comments (one per line)", height=150, placeholder="Comment 1\nComment 2\nComment 3...")
+    bulk_file = st.file_uploader("Or upload a TXT / CSV file", type=["txt", "csv"])
+
+    if st.button("Scan Batch", type="primary"):
+        items = []
+        if pasted_bulk.strip():
+            items.extend([line.strip() for line in pasted_bulk.splitlines() if line.strip()])
+        if bulk_file is not None:
+            if bulk_file.name.lower().endswith(".csv"):
+                try:
+                    up_df = pd.read_csv(bulk_file)
+                    text_col = next((c for c in up_df.columns if c.lower() in ("comment", "text", "tweet", "message", "content")), up_df.columns[0])
+                    items.extend([str(v).strip() for v in up_df[text_col].dropna().tolist() if str(v).strip()])
+                except Exception as e:
+                    st.error(f"Could not read CSV: {e}")
+            else:
+                raw_txt = bulk_file.getvalue().decode("utf-8", errors="ignore")
+                items.extend([line.strip() for line in raw_txt.splitlines() if line.strip()])
+
+        if not items:
+            st.warning("Paste at least one line or upload a file first.")
+        else:
+            rows = []
+            counts = {"Hate Speech": 0, "Offensive Language": 0, "Clean / Neutral": 0}
+            for idx, txt in enumerate(items[:500], start=1):
+                label, conf, _, triggers = classify_text(txt, custom_words)
+                counts[label] += 1
+                rows.append({
+                    "#": idx,
+                    "Status": to_badge(label),
+                    "Confidence": f"{conf:.1f}%",
+                    "Key Terms": triggers,
+                    "Comment": txt,
+                })
+            df_res = pd.DataFrame(rows)
+            priority = {"Hate Speech": 0, "Offensive": 1, "Clean": 2}
+            df_res["sort_key"] = df_res["Status"].map(priority)
+            df_res = df_res.sort_values("sort_key").drop(columns=["sort_key"])
+            st.session_state["batch_results"] = df_res
+            st.session_state["batch_counts"] = counts
+            add_history("Batch Scan", f"{len(df_res)} entries", len(df_res), counts)
+
+    if "batch_results" in st.session_state:
+        render_results_panel(
+            st.session_state["batch_results"],
+            st.session_state["batch_counts"],
+            "Batch Scan Breakdown",
+            "batch_hate_speech_report.csv",
+            "batch_filter",
+        )
+
+
+# TAB 4: Quick Text Check
+with tab4:
+    user_text = st.text_area("Paste a comment or sentence", height=120, placeholder="Type or paste text here...")
+    if st.button("Analyze Text", type="primary"):
+        if not user_text or len(user_text.strip()) < 2:
+            st.warning("Please enter some text first.")
+        else:
+            top_label, top_score, conf_dict, triggers = classify_text(user_text, custom_words)
+            if top_label == "Hate Speech":
+                st.error(f"**Prediction:** {top_label} ({top_score:.1f}% confidence)")
+            elif top_label == "Offensive Language":
+                st.warning(f"**Prediction:** {top_label} ({top_score:.1f}% confidence)")
+            else:
+                st.success(f"**Prediction:** {top_label} ({top_score:.1f}% confidence)")
+            if triggers != "-":
+                st.write(f"**Top Trigger Terms:** `{triggers}`")
+            st.bar_chart(pd.Series(conf_dict), width="stretch")
+            
