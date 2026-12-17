@@ -377,6 +377,15 @@ def render_results_panel(df_res, counts, chart_title, csv_name, filter_key):
     c3.metric("Offensive", f"{counts['Offensive Language']} ({counts['Offensive Language']/total*100:.1f}%)")
     c4.metric("Clean", f"{counts['Clean / Neutral']} ({counts['Clean / Neutral']/total*100:.1f}%)")
 
+    hate_df = df_res[df_res["Status"] == "Hate Speech"]
+    if not hate_df.empty:
+        st.subheader("Hate Speech Comments")
+        for _, row in hate_df.iterrows():
+            author = row["Author / Time"] if "Author / Time" in row and pd.notna(row["Author / Time"]) and str(row["Author / Time"]).strip() else (row["Time"] if "Time" in row else "Unknown")
+            comment = row["Text"] if "Text" in row else (row["Spoken Text"] if "Spoken Text" in row else row.get("Comment", ""))
+            st.error(f"**Author:** {author}")
+            st.text(str(comment))
+
     fig = make_chart(counts, chart_title)
     st.pyplot(fig)
     plt.close(fig)
@@ -477,7 +486,7 @@ with tab1:
                     "Confidence": f"{conf:.1f}%",
                     "Key Terms": triggers,
                     "Author / Time": author,
-                    "Text": txt[:500],
+                    "Text": txt,
                 })
 
             try:
@@ -519,7 +528,6 @@ with tab1:
                     except Exception as e:
                         notes.append(f"Metadata extraction limited or blocked by {platform}: {e}")
 
-                # 2. Subtitles / Auto-captions
                 # 2. Subtitles / Auto-captions
                 if opt_captions:
                     with st.spinner("Checking captions / subtitles..."):
